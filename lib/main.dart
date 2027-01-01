@@ -370,6 +370,70 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _initAudio();
+    _checkApiKeyOnStart();
+  }
+
+  Future<void> _checkApiKeyOnStart() async {
+    final hasKey = await StudyApiService.hasAnyApiKey();
+    if (!hasKey && mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _openApiKeyDialog(isFirstSetup: true);
+      });
+    }
+  }
+
+  Future<void> _openApiKeyDialog({bool isFirstSetup = false}) async {
+    final existing = await StudyApiService.loadSavedKeysRaw();
+    if (!mounted) return;
+    final controller = TextEditingController(text: existing);
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: !isFirstSetup,
+      builder: (ctx) => AlertDialog(
+        title: Text(isFirstSetup ? 'Enter Gemini API Key' : 'Manage Gemini API Keys'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Paste your Gemini API key below. You can also paste multiple keys separated by commas so the app auto-switches if one runs out of quota.',
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: controller,
+              maxLines: 2,
+              decoration: const InputDecoration(
+                labelText: 'Gemini API Key(s)',
+                hintText: 'AIzaSy...',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          if (!isFirstSetup)
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+          FilledButton(
+            onPressed: () async {
+              final raw = controller.text.trim();
+              if (raw.isEmpty) return;
+              await StudyApiService.saveApiKeysRaw(raw);
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Gemini API key saved on device!')),
+                );
+              }
+            },
+            child: const Text('Save Key'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
   }
 
   /// Real app-exit / background detection on Android
@@ -1400,6 +1464,11 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                   }
                 },
                 icon: Icon(_isMuted ? Icons.volume_off : Icons.volume_up),
+              ),
+              IconButton(
+                tooltip: 'Gemini API Key',
+                onPressed: () => _openApiKeyDialog(),
+                icon: const Icon(Icons.vpn_key_outlined),
               ),
               IconButton(
                 tooltip: 'Buddy Settings',

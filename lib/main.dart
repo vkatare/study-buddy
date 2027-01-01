@@ -63,6 +63,7 @@ class _HomeScreenState extends State<HomeScreen> {
   StudyLanguage _language = StudyLanguage.hinglish;
   String _persona = 'Friendly Classmate';
   VoiceMode _voiceMode = VoiceMode.geminiHd;
+  ReplySpeed _replySpeed = ReplySpeed.fast;
 
   @override
   void initState() {
@@ -89,6 +90,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _voiceMode = prefs['voiceMode'] == VoiceMode.instant.name
           ? VoiceMode.instant
           : VoiceMode.geminiHd;
+      _replySpeed = ReplySpeed.fast;
       _activeTopic = savedTopic.isNotEmpty
           ? savedTopic
           : (topics.isNotEmpty ? topics.first.focusContext : 'General Revision');
@@ -189,6 +191,10 @@ class _HomeScreenState extends State<HomeScreen> {
     _buddyKey.currentState?.handleVoiceModeChanged(mode);
   }
 
+  void _updateReplySpeed(ReplySpeed speed) {
+    setState(() => _replySpeed = speed);
+  }
+
   @override
   void dispose() {
     _geminiScanner.close();
@@ -224,10 +230,12 @@ class _HomeScreenState extends State<HomeScreen> {
               language: _language,
               persona: _persona,
               voiceMode: _voiceMode,
+              replySpeed: _replySpeed,
               onSelectTopic: (t) => _focusOnTopic(t, autoStart: false),
               onLanguageChanged: _updateLanguage,
               onPersonaChanged: _updatePersona,
               onVoiceModeChanged: _updateVoiceMode,
+              onReplySpeedChanged: _updateReplySpeed,
               onMessagesAdded: _appendChatMessages,
             ),
             SyllabusTab(
@@ -274,7 +282,7 @@ class _HomeScreenState extends State<HomeScreen> {
 }
 
 // ============================================================================
-// TAB 1 (PRIMARY): STUDY BUDDY (GEMINI LIVE VOICE + CHAT + TTS)
+// TAB 1 (PRIMARY): STUDY BUDDY (GEMINI VOICE + CHAT + 3.8 TTS)
 // ============================================================================
 class FocusBuddyTab extends StatefulWidget {
   final StudyApiService api;
@@ -287,10 +295,12 @@ class FocusBuddyTab extends StatefulWidget {
   final StudyLanguage language;
   final String persona;
   final VoiceMode voiceMode;
+  final ReplySpeed replySpeed;
   final ValueChanged<String> onSelectTopic;
   final ValueChanged<StudyLanguage> onLanguageChanged;
   final ValueChanged<String> onPersonaChanged;
   final ValueChanged<VoiceMode> onVoiceModeChanged;
+  final ValueChanged<ReplySpeed> onReplySpeedChanged;
   final ValueChanged<List<ChatMessage>> onMessagesAdded;
 
   const FocusBuddyTab({
@@ -305,10 +315,12 @@ class FocusBuddyTab extends StatefulWidget {
     required this.language,
     required this.persona,
     required this.voiceMode,
+    required this.replySpeed,
     required this.onSelectTopic,
     required this.onLanguageChanged,
     required this.onPersonaChanged,
     required this.onVoiceModeChanged,
+    required this.onReplySpeedChanged,
     required this.onMessagesAdded,
   });
 
@@ -329,8 +341,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
   Timer? _autoListenTimer;
   int _sessionSeconds = 0;
 
-  Uint8List? _lastAudioBytes;
-  String? _lastVoiceStreamUrl;
+  final List<Uint8List> _lastAudioClips = [];
   String? _lastSpokenText;
   String? _lastDetectedLanguageCode;
   String _latestReply =
@@ -342,22 +353,20 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
   bool _isRecording = false;
   bool _isTranscribing = false;
   bool _isThinking = false;
+  bool _isSynthesizing = false;
   bool _isSpeaking = false;
   bool _isMuted = false;
   bool _showTranscript = false;
   double _micLevel = 0.0;
 
   String _activeTtsLocale = '';
-  final List<String> _speechQueue = [];
-  String _sentenceBuffer = '';
-  bool _isPumpingSpeech = false;
-  bool _streamSpeechComplete = false;
-  Completer<void>? _activePlayerCompleter;
-  final Map<String, Future<Uint8List?>> _ttsPrefetch = {};
-
   int _turnToken = 0;
   int _handsFreeToken = 0;
   bool _handlingPlaybackEnd = false;
+  Completer<void>? _activePlayerCompleter;
+  final List<_PendingSpeechClip> _audioQueue = [];
+  bool _isPlayingQueue = false;
+  bool _replyStreamDone = true;
 
   static const _personas = [
     'Friendly Classmate',
@@ -390,7 +399,9 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
       context: context,
       barrierDismissible: !isFirstSetup,
       builder: (ctx) => AlertDialog(
-        title: Text(isFirstSetup ? 'Enter Gemini API Key' : 'Manage Gemini API Keys'),
+        title: Text(
+          isFirstSetup ? 'Enter Gemini API Key' : 'Manage Gemini API Keys',
+        ),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -424,7 +435,9 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
               if (ctx.mounted) Navigator.pop(ctx);
               if (mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Gemini API key saved on device!')),
+                  const SnackBar(
+                    content: Text('Gemini API key saved on device!'),
+                  ),
                 );
               }
             },
@@ -436,7 +449,6 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     controller.dispose();
   }
 
-  /// Real app-exit / background detection on Android
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused) {
@@ -454,7 +466,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
 
   Future<void> _initAudio() async {
     await _tts.awaitSpeakCompletion(true);
-    await _tts.setSpeechRate(0.54);
+    await _tts.setSpeechRate(0.48);
     await _tts.setPitch(1.0);
 
     _tts.setStartHandler(() {
@@ -475,14 +487,15 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     _playerStateSub = _audioPlayer.onPlayerStateChanged.listen((state) {
       if (!mounted) return;
       if (state == PlayerState.playing) {
-        setState(() => _isSpeaking = true);
+        setState(() {
+          _isSynthesizing = false;
+          _isSpeaking = true;
+        });
       } else if (state == PlayerState.stopped || state == PlayerState.paused) {
         setState(() => _isSpeaking = false);
       }
     });
 
-    // Maps to HTML5 <audio>.onended on Chrome Web and native completion on mobile.
-    // Automatically restarts mic listening when Hands-Free Mode is active.
     _playerCompleteSub = _audioPlayer.onPlayerComplete.listen((_) {
       if (!mounted) return;
       _onTtsPlaybackFinished();
@@ -493,7 +506,11 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     if (_activePlayerCompleter != null && !_activePlayerCompleter!.isCompleted) {
       _activePlayerCompleter!.complete();
     }
-    if (_isPumpingSpeech || _speechQueue.isNotEmpty || (!_streamSpeechComplete && _isThinking)) {
+    if (_isPlayingQueue ||
+        _audioQueue.isNotEmpty ||
+        !_replyStreamDone ||
+        _isThinking ||
+        _isSynthesizing) {
       return;
     }
     if (_handlingPlaybackEnd) return;
@@ -502,7 +519,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
       setState(() => _isSpeaking = false);
     }
     if (_handsFreeMode && !_isMuted && !_isThinking && !_isTranscribing) {
-      _scheduleNextHandsFreeListen(delayMs: 120);
+      _scheduleNextHandsFreeListen(delayMs: 180);
     }
     Future<void>.microtask(() => _handlingPlaybackEnd = false);
   }
@@ -516,6 +533,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
           _isMuted ||
           loopToken != _handsFreeToken ||
           _isThinking ||
+          _isSynthesizing ||
           _isTranscribing ||
           _isSpeaking ||
           _isRecording) {
@@ -525,12 +543,17 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     });
   }
 
-  String _cleanForDeviceTts(String raw) {
+  String _cleanForSpeech(String raw) {
     return raw
         .replaceAll(RegExp(r'```[\s\S]*?```'), ' ')
-        .replaceAll(RegExp(r'[*#`_]'), '')
-        .replaceAll(RegExp(r'\.{2,}|…+'), ',')
+        .replaceAll(RegExp(r'\[(\d+)\]'), '')
+        .replaceAll(RegExp(r'[*#`]'), '')
+        .replaceAllMapped(
+          RegExp(r'([.!?।])\s*\r?\n+'),
+          (m) => '${m.group(1)} ',
+        )
         .replaceAll(RegExp(r'\r?\n+'), '. ')
+        .replaceAll(RegExp(r'\.{2,}|…+'), '.')
         .replaceAll(RegExp(r'\s{2,}'), ' ')
         .trim();
   }
@@ -582,7 +605,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
       });
     }
     await _sendToBuddy(
-      "Hi! I'm starting my focus session on $topic. Greet me casually in 2 short upbeat sentences and ask one quick starter question.",
+      "Hi! I'm starting $topic. Greet me in 1 very short sentence (under 14 words) and ask one tiny starter question.",
       spokenMode: true,
     );
   }
@@ -590,15 +613,16 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
   Future<void> _stopAllAudio() async {
     _turnToken++;
     _autoListenTimer?.cancel();
-    _speechQueue.clear();
-    _sentenceBuffer = '';
-    _ttsPrefetch.clear();
-    _isPumpingSpeech = false;
-    _streamSpeechComplete = true;
+    _audioQueue.clear();
+    _replyStreamDone = true;
+    _isPlayingQueue = false;
     if (_activePlayerCompleter != null && !_activePlayerCompleter!.isCompleted) {
       _activePlayerCompleter!.complete();
     }
     _activePlayerCompleter = null;
+    if (mounted && _isSynthesizing) {
+      setState(() => _isSynthesizing = false);
+    }
     if (_isSpeaking) {
       unawaited(_audioPlayer.stop());
       unawaited(_tts.stop());
@@ -624,7 +648,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
       });
     }
 
-    if (!_isThinking && !_isTranscribing) {
+    if (!_isThinking && !_isSynthesizing && !_isTranscribing) {
       await _startHandsFreeListening(loopToken);
     }
   }
@@ -651,24 +675,10 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
         loopToken != _handsFreeToken ||
         _isRecording ||
         _isThinking ||
+        _isSynthesizing ||
         _isTranscribing ||
         _isSpeaking) {
       return;
-    }
-
-    // Pre-warm the Gemini Live WebSocket in the background while the student speaks
-    if (widget.voiceMode == VoiceMode.geminiHd) {
-      unawaited(
-        widget.api.warmupLiveSession(
-          currentTopic: widget.currentTopic,
-          extractedNotes: widget.extractedNotes,
-          history: widget.chatHistory,
-          language: widget.language,
-          persona: widget.persona,
-          sessionId: widget.sessionId,
-          detectedLanguageCode: _lastDetectedLanguageCode,
-        ),
-      );
     }
 
     final started = await _recorder.startRecording(
@@ -677,7 +687,6 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
       minSpeechRms: 0.016,
       onLevelChanged: (level) {
         if (!mounted || !_isRecording) return;
-        // Throttle tiny visual jitter
         if ((level - _micLevel).abs() > 0.04) {
           setState(() => _micLevel = level);
         }
@@ -736,10 +745,8 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
   }
 
   Future<void> _toggleRecording() async {
-    if (_isThinking || _isTranscribing) return;
+    if (_isThinking || _isSynthesizing || _isTranscribing) return;
 
-    // Always hands-free Live voice: tapping the orb starts continuous listening,
-    // or stops the current session cleanly.
     if (_handsFreeMode) {
       if (_isRecording) {
         await _finishRecordingAndSend(fromHandsFree: true);
@@ -761,165 +768,182 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     setState(() {
       _isRecording = false;
       _micLevel = 0.0;
-      _isTranscribing = true;
+      _isTranscribing = false;
+      _isThinking = true;
+      _isSynthesizing = false;
     });
+
+    _ensureTimerRunning();
+    unawaited(_stopAllAudio());
+    final token = _turnToken;
+    final turnSw = Stopwatch()..start();
 
     try {
       final wavBytes = await _recorder.stopAndBuildWav();
       if (wavBytes == null || wavBytes.length < 400) {
-        if (mounted) setState(() => _isTranscribing = false);
+        if (mounted && token == _turnToken) {
+          setState(() => _isThinking = false);
+        }
         if (fromHandsFree && _handsFreeMode && !_isMuted) {
           _scheduleNextHandsFreeListen(delayMs: 220);
         }
         return;
       }
 
-      // Fast path (default): single SSE stream for Gemini Live speech-to-speech.
-      // Pushes progressive WAV URL, transcript, reply deltas, and done without polling.
-      if (widget.voiceMode == VoiceMode.geminiHd && !_isMuted) {
-        unawaited(_stopAllAudio());
-        final token = _turnToken;
-        bool receivedAudio = false;
-        final replyBuf = StringBuffer();
-        String finalTranscript = '';
-        String finalLocale = _lastDetectedLanguageCode ?? widget.language.ttsCode;
+      // Single-call direct audio -> gemini-helium with 2-part overlapped TTS:
+      // Sentence 1 starts synthesizing as soon as it finishes streaming while
+      // Sentence 2 is still generating, eliminating the separate "Preparing voice…" stall.
+      _replyStreamDone = false;
+      _lastAudioClips.clear();
+      bool startedFirstChunk = false;
+      int sentCharCount = 0;
 
-        try {
-          await for (final evt in widget.api.streamVoiceTurn(
-            audioBytes: wavBytes,
-            mimeType: 'audio/wav',
-            currentTopic: widget.currentTopic,
-            extractedNotes: widget.extractedNotes,
-            history: widget.chatHistory,
-            language: widget.language,
-            persona: widget.persona,
-            sessionId: widget.sessionId,
-            detectedLanguageCode: _lastDetectedLanguageCode,
-          )) {
-            if (!mounted || token != _turnToken) return;
+      final rawBuf = StringBuffer();
+      String finalLocale = widget.language.id == 'hinglish'
+          ? 'en-IN'
+          : (_lastDetectedLanguageCode ?? widget.language.ttsCode);
 
-            switch (evt.type) {
-              case 'audio':
-                if (evt.audioUrl.isNotEmpty) {
-                  receivedAudio = true;
-                  final fullUrl = widget.api.resolveUrl(evt.audioUrl);
-                  _lastAudioBytes = null;
-                  _lastVoiceStreamUrl = fullUrl;
-                  _lastDetectedLanguageCode = evt.languageCode;
-                  finalLocale = evt.languageCode;
-                  setState(() {
-                    _isTranscribing = false;
-                    _isThinking = false;
-                    _isSpeaking = true;
-                  });
-                  // Non-blocking: start audio playback immediately without holding the SSE loop
-                  unawaited(_audioPlayer.play(UrlSource(fullUrl)));
-                }
-                break;
-              case 'transcript':
-                if (evt.text.isNotEmpty) {
-                  finalTranscript = evt.text;
-                  _recognizedWords = evt.text;
-                  if (_showTranscript) setState(() {});
-                }
-                break;
-              case 'delta':
-                if (evt.text.isNotEmpty) {
-                  replyBuf.write(evt.text);
-                  _latestReply = replyBuf.toString().trim();
-                  _lastSpokenText = _latestReply;
-                  if (_showTranscript) setState(() {});
-                }
-                break;
-              case 'done':
-                if (evt.transcript.isNotEmpty) {
-                  finalTranscript = evt.transcript;
-                  _recognizedWords = evt.transcript;
-                }
-                final completedReply = evt.reply.isNotEmpty
-                    ? evt.reply
-                    : replyBuf.toString().trim();
-                if (completedReply.isNotEmpty) {
-                  _latestReply = completedReply;
-                  _lastSpokenText = completedReply;
-                }
-                finalLocale = evt.languageCode;
-                _lastDetectedLanguageCode = evt.languageCode;
-                if (_showTranscript) setState(() {});
-
-                if (!evt.flagged && completedReply.isNotEmpty) {
-                  final now = DateTime.now().toIso8601String();
-                  final userLine = finalTranscript.isNotEmpty
-                      ? finalTranscript
-                      : '(voice message)';
-                  _persistMessagesInBackground([
-                    ChatMessage(
-                      role: 'user',
-                      content: userLine,
-                      languageCode: finalLocale,
-                      timestampIso: now,
-                    ),
-                    ChatMessage(
-                      role: 'assistant',
-                      content: completedReply,
-                      languageCode: finalLocale,
-                      timestampIso: now,
-                    ),
-                  ]);
-                }
-                break;
-              case 'error':
-                if (!receivedAudio) {
-                  throw StudyApiException(
-                    evt.error ?? 'Live voice stream failed.',
-                  );
-                }
-                break;
-            }
-          }
-
-          if (receivedAudio) return;
-        } catch (liveErr) {
-          debugPrint('Live voiceTurnStream fallback to fast transcribe+chat: $liveErr');
-          if (receivedAudio) return;
-        }
-      }
-
-      // Fast fallback / Instant mode: gemini-3.5-transcribe + SSE streaming chat + sentence-queue TTS
-      final sttResult = await widget.api.transcribeAudio(
+      await for (final evt in widget.api.streamAudioTutorReply(
         audioBytes: wavBytes,
         mimeType: 'audio/wav',
+        currentTopic: widget.currentTopic,
+        extractedNotes: widget.extractedNotes,
+        history: widget.chatHistory,
         language: widget.language,
+        persona: widget.persona,
         sessionId: widget.sessionId,
-      );
+        detectedLanguageCode: finalLocale,
+        fastMode: widget.replySpeed == ReplySpeed.fast,
+      )) {
+        if (!mounted || token != _turnToken) return;
 
-      if (!mounted) return;
-      _lastDetectedLanguageCode = sttResult.detectedLanguageCode;
-      _recognizedWords = sttResult.transcript;
-      setState(() {
-        _isTranscribing = false;
-      });
+        switch (evt.type) {
+          case 'delta':
+            if (evt.text.isEmpty) break;
+            rawBuf.write(evt.text);
+            final rawStr = rawBuf.toString();
+            final replyMatch = RegExp(
+              r'REPLY:\s*([\s\S]+)',
+              caseSensitive: false,
+            ).firstMatch(rawStr);
+            if (replyMatch != null) {
+              final currentReply = replyMatch.group(1)!;
+              if (_showTranscript) {
+                _latestReply = currentReply.trim();
+                setState(() {});
+              }
+              if (!_isMuted && !startedFirstChunk) {
+                final endIdx = _findFirstSentenceEnd(currentReply);
+                if (endIdx > 0) {
+                  final firstSentence = currentReply.substring(0, endIdx).trim();
+                  if (firstSentence.isNotEmpty) {
+                    startedFirstChunk = true;
+                    sentCharCount = endIdx;
+                    _enqueueSpeechChunk(firstSentence, token, finalLocale);
+                  }
+                }
+              }
+            }
+            break;
 
-      if (sttResult.transcript.isEmpty) {
-        if (fromHandsFree && _handsFreeMode && !_isMuted) {
-          _scheduleNextHandsFreeListen(delayMs: 220);
-          return;
+          case 'done':
+            _replyStreamDone = true;
+            finalLocale = evt.languageCode;
+            _lastDetectedLanguageCode = finalLocale;
+            final rawText =
+                (evt.reply.isNotEmpty ? evt.reply : rawBuf.toString()).trim();
+
+            if (rawText.isEmpty ||
+                rawText.toUpperCase() == 'SILENCE' ||
+                rawText.toUpperCase().startsWith('SILENCE')) {
+              if (mounted) setState(() => _isThinking = false);
+              if (fromHandsFree && _handsFreeMode && !_isMuted) {
+                _scheduleNextHandsFreeListen(delayMs: 220);
+                return;
+              }
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Could not catch that—please try again.'),
+                ),
+              );
+              return;
+            }
+
+            final heardMatch = RegExp(
+              r'HEARD:\s*(.+)',
+              caseSensitive: false,
+            ).firstMatch(rawText);
+            final replyMatch = RegExp(
+              r'REPLY:\s*([\s\S]+)',
+              caseSensitive: false,
+            ).firstMatch(rawText);
+
+            final transcript = (heardMatch?.group(1) ?? '').trim();
+            final completedReply = (replyMatch?.group(1) ??
+                    rawText.replaceFirst(
+                      RegExp(r'^HEARD:.*$', multiLine: true),
+                      '',
+                    ))
+                .trim();
+
+            if (transcript.isNotEmpty) {
+              _recognizedWords = transcript;
+            }
+            _latestReply = completedReply;
+            _lastSpokenText = completedReply;
+
+            if (mounted && _isThinking && !_isPlayingQueue) {
+              setState(() => _isThinking = false);
+            }
+
+            if (completedReply.isNotEmpty) {
+              final now = DateTime.now().toIso8601String();
+              _persistMessagesInBackground([
+                ChatMessage(
+                  role: 'user',
+                  content:
+                      transcript.isNotEmpty ? transcript : '(voice question)',
+                  languageCode: finalLocale,
+                  timestampIso: now,
+                ),
+                ChatMessage(
+                  role: 'assistant',
+                  content: completedReply,
+                  languageCode: finalLocale,
+                  timestampIso: now,
+                ),
+              ]);
+            }
+
+            if (!_isMuted && completedReply.isNotEmpty) {
+              final remaining = startedFirstChunk && sentCharCount < completedReply.length
+                  ? completedReply.substring(sentCharCount).trim()
+                  : (startedFirstChunk ? '' : completedReply);
+              if (remaining.isNotEmpty) {
+                _enqueueSpeechChunk(remaining, token, finalLocale);
+              } else if (!_isPlayingQueue && _audioQueue.isEmpty && _handsFreeMode) {
+                _scheduleNextHandsFreeListen(delayMs: 180);
+              }
+              turnSw.stop();
+              debugPrint(
+                '[StudyBuddy Timing] Stream done=${turnSw.elapsedMilliseconds}ms (Audio+LLM=${widget.api.lastLlmMs}ms, TTFT=${widget.api.lastTtftMs}ms, TTS=${widget.api.lastTtsMs}ms, overlapped=$startedFirstChunk)',
+              );
+            } else if (_handsFreeMode && !_isMuted) {
+              _scheduleNextHandsFreeListen(delayMs: 180);
+            }
+            break;
+
+          case 'error':
+            throw StudyApiException(evt.error ?? 'Voice tutor failed.');
         }
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not catch that—please try again.')),
-        );
-        return;
       }
-
-      await _sendToBuddy(
-        sttResult.transcript,
-        spokenMode: true,
-        detectedLanguageCode: sttResult.detectedLanguageCode,
-      );
     } catch (e) {
-      if (mounted) {
+      _replyStreamDone = true;
+      if (mounted && token == _turnToken) {
         setState(() {
           _isTranscribing = false;
+          _isThinking = false;
+          _isSynthesizing = false;
           if (fromHandsFree) _handsFreeMode = false;
         });
         ScaffoldMessenger.of(context).showSnackBar(
@@ -929,49 +953,142 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     }
   }
 
-  /// Extracts complete sentences from _sentenceBuffer so the very first sentence
-  /// starts speaking immediately while the rest of the SSE response keeps generating.
-  List<String> _drainCompleteSentences({bool flush = false}) {
-    final ready = <String>[];
-    final boundary = RegExp(r'(.*?[.!?।]+)(?:\s+|$)', dotAll: true);
-
-    while (true) {
-      final match = boundary.firstMatch(_sentenceBuffer);
-      if (match != null && match.start == 0) {
-        final sentence = match.group(1)?.trim() ?? '';
-        _sentenceBuffer = _sentenceBuffer.substring(match.end);
-        if (sentence.isNotEmpty) ready.add(sentence);
+  /// Finds the end of the first full sentence (>= 18 chars) while skipping
+  /// abbreviations (e.g., Dr., Fig., vs.) and decimal numbers (3.14).
+  int _findFirstSentenceEnd(String text) {
+    final re = RegExp(r'[.!?।](?:\s+|$)');
+    for (final m in re.allMatches(text)) {
+      final idx = m.start;
+      if (idx < 18) continue;
+      final before = text.substring(0, idx).toLowerCase();
+      if (RegExp(
+        r'(?:\be\.g|\bi\.e|\bdr|\bmr|\bmrs|\bms|\bprof|\bfig|\bno|\bvs|\bapprox|\bst|\betc)$',
+      ).hasMatch(before)) {
         continue;
       }
-
-      final newlineIdx = _sentenceBuffer.indexOf('\n');
-      if (newlineIdx >= 0) {
-        final line = _sentenceBuffer.substring(0, newlineIdx).trim();
-        _sentenceBuffer = _sentenceBuffer.substring(newlineIdx + 1);
-        if (line.isNotEmpty) ready.add(line);
+      if (text[idx] == '.' &&
+          idx > 0 &&
+          RegExp(r'\d').hasMatch(text[idx - 1]) &&
+          idx + 1 < text.length &&
+          RegExp(r'\d').hasMatch(text[idx + 1])) {
         continue;
       }
+      return m.end;
+    }
+    return -1;
+  }
 
-      // If a single long sentence is still streaming, flush at a comma/clause past 120 chars
-      if (_sentenceBuffer.length >= 120) {
-        final clauseIdx = _sentenceBuffer.lastIndexOf(RegExp(r'[,;:]\s'));
-        if (clauseIdx > 30) {
-          final clause = _sentenceBuffer.substring(0, clauseIdx + 1).trim();
-          _sentenceBuffer = _sentenceBuffer.substring(clauseIdx + 1).trimLeft();
-          if (clause.isNotEmpty) ready.add(clause);
+  void _enqueueSpeechChunk(String rawText, int token, String locale) {
+    final cleaned = _cleanForSpeech(rawText);
+    if (_isMuted || cleaned.isEmpty || token != _turnToken) return;
+
+    final ttsLocale = widget.language.id == 'hinglish' ? 'en-IN' : locale;
+    final Future<Uint8List?> audioFuture = widget.voiceMode == VoiceMode.geminiHd
+        ? widget.api.synthesizeSpeech(
+            text: cleaned,
+            language: widget.language,
+            detectedLanguageCode: ttsLocale,
+            persona: widget.persona,
+            sessionId: widget.sessionId,
+          )
+        : Future<Uint8List?>.value(null);
+
+    _audioQueue.add(
+      _PendingSpeechClip(
+        text: cleaned,
+        locale: ttsLocale,
+        audioFuture: audioFuture,
+      ),
+    );
+    if (!_isPlayingQueue) {
+      unawaited(_drainAudioQueue(token));
+    }
+  }
+
+  Future<void> _drainAudioQueue(int token) async {
+    if (_isPlayingQueue) return;
+    _isPlayingQueue = true;
+
+    try {
+      while (_audioQueue.isNotEmpty &&
+          mounted &&
+          token == _turnToken &&
+          !_isMuted) {
+        final clip = _audioQueue.removeAt(0);
+        if (widget.voiceMode == VoiceMode.instant) {
+          if (mounted) {
+            setState(() {
+              _isThinking = false;
+              _isSynthesizing = false;
+              _isSpeaking = true;
+            });
+          }
+          await _setDeviceTtsLanguageIfNeeded(clip.locale);
+          if (!mounted || token != _turnToken || _isMuted) break;
+          await _tts.speak(clip.text);
           continue;
         }
+
+        final wavBytes = await clip.audioFuture;
+        if (!mounted || token != _turnToken || _isMuted) break;
+
+        if (wavBytes != null) {
+          _lastAudioClips.add(wavBytes);
+          if (mounted) {
+            setState(() {
+              _isThinking = false;
+              _isSynthesizing = false;
+              _isSpeaking = true;
+            });
+          }
+          final completer = Completer<void>();
+          _activePlayerCompleter = completer;
+          await _audioPlayer.play(BytesSource(wavBytes));
+          await completer.future;
+          if (_activePlayerCompleter == completer) {
+            _activePlayerCompleter = null;
+          }
+          continue;
+        }
+
+        // Transparent fallback if Gemini TTS failed
+        final err = widget.api.lastTtsError;
+        if (err != null && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Using device voice ($err)'),
+              duration: const Duration(seconds: 4),
+            ),
+          );
+        }
+        if (mounted) {
+          setState(() {
+            _isThinking = false;
+            _isSynthesizing = false;
+            _isSpeaking = true;
+          });
+        }
+        await _setDeviceTtsLanguageIfNeeded(clip.locale);
+        if (!mounted || token != _turnToken || _isMuted) break;
+        await _tts.speak(clip.text);
       }
-      break;
+    } catch (e) {
+      debugPrint('Speech playback error: $e');
+    } finally {
+      _isPlayingQueue = false;
+      if (mounted &&
+          token == _turnToken &&
+          _audioQueue.isEmpty &&
+          _replyStreamDone) {
+        setState(() {
+          _isSynthesizing = false;
+          _isSpeaking = false;
+        });
+        if (_handsFreeMode && !_isMuted && !_isThinking && !_isTranscribing) {
+          _scheduleNextHandsFreeListen(delayMs: 180);
+        }
+      }
     }
-
-    if (flush) {
-      final tail = _sentenceBuffer.trim();
-      _sentenceBuffer = '';
-      if (tail.isNotEmpty) ready.add(tail);
-    }
-
-    return ready;
   }
 
   Future<void> _setDeviceTtsLanguageIfNeeded(String locale) async {
@@ -980,126 +1097,42 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     await _tts.setLanguage(locale);
   }
 
-  Future<Uint8List?> _prefetchSentenceAudio(String sentence, String locale) {
-    final key = '$locale|$sentence';
-    return _ttsPrefetch.putIfAbsent(
-      key,
-      () => widget.api
-          .synthesizeSpeech(
-            text: sentence,
-            language: widget.language,
-            detectedLanguageCode: locale,
-            sessionId: widget.sessionId,
-          )
-          .catchError((Object e) {
-        debugPrint('Sentence TTS prefetch fallback: $e');
-        return null;
-      }),
-    );
-  }
-
-  void _enqueueSentences(List<String> sentences, int token, String locale) {
-    if (_isMuted || token != _turnToken || sentences.isEmpty) return;
-    for (final s in sentences) {
-      final cleaned = _cleanForDeviceTts(s);
-      if (cleaned.isEmpty) continue;
-      _speechQueue.add(cleaned);
-      if (widget.voiceMode == VoiceMode.geminiHd) {
-        unawaited(_prefetchSentenceAudio(cleaned, locale));
-      }
-    }
-    if (!_isPumpingSpeech && _speechQueue.isNotEmpty) {
-      unawaited(_pumpSpeechQueue(token, locale));
-    }
-  }
-
-  Future<void> _pumpSpeechQueue(int token, String locale) async {
-    if (_isPumpingSpeech) return;
-    _isPumpingSpeech = true;
-
-    try {
-      while (_speechQueue.isNotEmpty && mounted && token == _turnToken && !_isMuted) {
-        final sentence = _speechQueue.removeAt(0);
-        if (mounted && !_isSpeaking) {
-          setState(() {
-            _isThinking = false;
-            _isSpeaking = true;
-          });
-        }
-
-        if (widget.voiceMode == VoiceMode.geminiHd) {
-          // Warm the next sentence in parallel while current sentence plays
-          if (_speechQueue.isNotEmpty) {
-            unawaited(_prefetchSentenceAudio(_speechQueue.first, locale));
-          }
-          final wavBytes = await _prefetchSentenceAudio(sentence, locale);
-          _ttsPrefetch.remove('$locale|$sentence');
-          if (!mounted || token != _turnToken || _isMuted) break;
-
-          if (wavBytes != null) {
-            final completer = Completer<void>();
-            _activePlayerCompleter = completer;
-            unawaited(_audioPlayer.play(BytesSource(wavBytes)));
-            await completer.future;
-            if (_activePlayerCompleter == completer) {
-              _activePlayerCompleter = null;
-            }
-            continue;
-          }
-        }
-
-        await _setDeviceTtsLanguageIfNeeded(locale);
-        if (!mounted || token != _turnToken || _isMuted) break;
-        await _tts.speak(sentence);
-      }
-    } catch (e) {
-      debugPrint('Speech queue error: $e');
-    } finally {
-      _isPumpingSpeech = false;
-      if (mounted && token == _turnToken && _speechQueue.isEmpty && _streamSpeechComplete) {
-        setState(() => _isSpeaking = false);
-        if (_handsFreeMode && !_isMuted && !_isThinking && !_isTranscribing) {
-          _scheduleNextHandsFreeListen(delayMs: 120);
-        }
-      }
-    }
-  }
-
+  /// Replays cached Gemini HD clips immediately, or synthesizes text with
+  /// the same smooth 2-part queue (used for typed prompts & starter greeting).
   Future<void> _speakText(
     String text,
     int token, {
     String? languageCode,
     bool isReplay = false,
   }) async {
-    if (_isMuted || text.trim().isEmpty || token != _turnToken) return;
+    final cleaned = _cleanForSpeech(text);
+    if (_isMuted || cleaned.isEmpty || token != _turnToken) return;
 
-    final ttsLocale = languageCode ?? _lastDetectedLanguageCode ?? widget.language.ttsCode;
+    final ttsLocale = widget.language.id == 'hinglish'
+        ? 'en-IN'
+        : (languageCode ?? _lastDetectedLanguageCode ?? widget.language.ttsCode);
 
-    if (widget.voiceMode == VoiceMode.instant) {
-      await _setDeviceTtsLanguageIfNeeded(ttsLocale);
-      if (token != _turnToken) return;
-      _streamSpeechComplete = true;
-      await _tts.speak(_cleanForDeviceTts(text));
+    if (isReplay && _lastSpokenText == text && _lastAudioClips.isNotEmpty) {
+      _replyStreamDone = true;
+      for (final bytes in _lastAudioClips) {
+        _audioQueue.add(
+          _PendingSpeechClip(
+            text: cleaned,
+            locale: ttsLocale,
+            audioFuture: Future<Uint8List?>.value(bytes),
+          ),
+        );
+      }
+      if (!_isPlayingQueue) {
+        unawaited(_drainAudioQueue(token));
+      }
       return;
     }
 
-    // Instant replay of cached Gemini HD voice audio (bytes or finalized live stream URL)
-    if (isReplay && _lastSpokenText == text) {
-      if (_lastAudioBytes != null) {
-        if (mounted) setState(() => _isSpeaking = true);
-        unawaited(_audioPlayer.play(BytesSource(_lastAudioBytes!)));
-        return;
-      }
-      if (_lastVoiceStreamUrl != null) {
-        if (mounted) setState(() => _isSpeaking = true);
-        unawaited(_audioPlayer.play(UrlSource(_lastVoiceStreamUrl!)));
-        return;
-      }
-    }
-
-    _streamSpeechComplete = true;
-    _sentenceBuffer = text;
-    _enqueueSentences(_drainCompleteSentences(flush: true), token, ttsLocale);
+    _replyStreamDone = true;
+    _lastAudioClips.clear();
+    _lastSpokenText = text;
+    _enqueueSpeechChunk(cleaned, token, ttsLocale);
   }
 
   Future<void> _replayLatest() async {
@@ -1119,16 +1152,16 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     _ensureTimerRunning();
     unawaited(_stopAllAudio());
     final token = _turnToken;
-    _streamSpeechComplete = false;
-    _sentenceBuffer = '';
-    _speechQueue.clear();
-    _ttsPrefetch.clear();
 
-    final ttsLocale =
-        detectedLanguageCode ?? _lastDetectedLanguageCode ?? widget.language.ttsCode;
+    final ttsLocale = widget.language.id == 'hinglish'
+        ? 'en-IN'
+        : (detectedLanguageCode ??
+            _lastDetectedLanguageCode ??
+            widget.language.ttsCode);
 
     setState(() {
       _isThinking = true;
+      _isSynthesizing = false;
       if (!spokenMode) _recognizedWords = '';
     });
 
@@ -1136,6 +1169,10 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     String finalLocale = ttsLocale;
     bool flagged = false;
     bool gotAnyDelta = false;
+    _replyStreamDone = false;
+    _lastAudioClips.clear();
+    bool startedFirstChunk = false;
+    int sentCharCount = 0;
 
     try {
       await for (final evt in widget.api.streamTutorReply(
@@ -1148,6 +1185,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
         spokenMode: spokenMode,
         sessionId: widget.sessionId,
         detectedLanguageCode: ttsLocale,
+        fastMode: widget.replySpeed == ReplySpeed.fast,
       )) {
         if (!mounted || token != _turnToken) return;
 
@@ -1156,20 +1194,25 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
             if (evt.text.isEmpty) break;
             gotAnyDelta = true;
             replyBuf.write(evt.text);
-            _sentenceBuffer += evt.text;
-            _latestReply = replyBuf.toString().trim();
-            _lastSpokenText = _latestReply;
+            final currentReply = replyBuf.toString();
+            _latestReply = currentReply.trim();
             if (_showTranscript) setState(() {});
 
-            // Queue and speak the very first complete sentence immediately while streaming continues
-            final ready = _drainCompleteSentences(flush: false);
-            if (ready.isNotEmpty) {
-              if (mounted && _isThinking) setState(() => _isThinking = false);
-              _enqueueSentences(ready, token, finalLocale);
+            if (spokenMode && !_isMuted && !startedFirstChunk) {
+              final endIdx = _findFirstSentenceEnd(currentReply);
+              if (endIdx > 0) {
+                final firstSentence = currentReply.substring(0, endIdx).trim();
+                if (firstSentence.isNotEmpty) {
+                  startedFirstChunk = true;
+                  sentCharCount = endIdx;
+                  _enqueueSpeechChunk(firstSentence, token, finalLocale);
+                }
+              }
             }
             break;
 
           case 'done':
+            _replyStreamDone = true;
             finalLocale = evt.languageCode;
             flagged = evt.flagged;
             _lastDetectedLanguageCode = finalLocale;
@@ -1177,21 +1220,11 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                 evt.reply.isNotEmpty ? evt.reply : replyBuf.toString().trim();
             _latestReply = completedReply;
             _lastSpokenText = completedReply;
-            _streamSpeechComplete = true;
 
-            if (mounted) {
+            if (mounted && _isThinking && !_isPlayingQueue) {
               setState(() => _isThinking = false);
             }
 
-            // Flush any remaining trailing sentence fragments to TTS immediately
-            final tail = _drainCompleteSentences(flush: true);
-            if (tail.isNotEmpty) {
-              _enqueueSentences(tail, token, finalLocale);
-            } else if (!_isPumpingSpeech && _speechQueue.isEmpty && _handsFreeMode && !_isMuted) {
-              _scheduleNextHandsFreeListen(delayMs: 120);
-            }
-
-            // Persist chat history asynchronously in the background (never blocks stream/speech)
             if (!flagged && completedReply.isNotEmpty) {
               final now = DateTime.now().toIso8601String();
               _persistMessagesInBackground([
@@ -1209,6 +1242,22 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                 ),
               ]);
             }
+
+            if (!_isMuted && completedReply.isNotEmpty) {
+              final remaining = startedFirstChunk &&
+                      sentCharCount < completedReply.length
+                  ? completedReply.substring(sentCharCount).trim()
+                  : (startedFirstChunk ? '' : completedReply);
+              if (remaining.isNotEmpty) {
+                _enqueueSpeechChunk(remaining, token, finalLocale);
+              } else if (!_isPlayingQueue &&
+                  _audioQueue.isEmpty &&
+                  _handsFreeMode) {
+                _scheduleNextHandsFreeListen(delayMs: 180);
+              }
+            } else if (_handsFreeMode && !_isMuted) {
+              _scheduleNextHandsFreeListen(delayMs: 180);
+            }
             break;
 
           case 'error':
@@ -1217,13 +1266,15 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
       }
 
       if (!gotAnyDelta && mounted && token == _turnToken && _isThinking) {
+        _replyStreamDone = true;
         setState(() => _isThinking = false);
       }
     } catch (e) {
+      _replyStreamDone = true;
       if (mounted && token == _turnToken) {
-        _streamSpeechComplete = true;
         setState(() {
           _isThinking = false;
+          _isSynthesizing = false;
           _handsFreeMode = false;
           _latestReply = 'Connection error: $e';
         });
@@ -1319,6 +1370,31 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                   },
                 ),
                 const SizedBox(height: 16),
+                Text(
+                  'Response Speed (Voice)',
+                  style: Theme.of(ctx).textTheme.labelLarge,
+                ),
+                const SizedBox(height: 8),
+                SegmentedButton<ReplySpeed>(
+                  segments: const [
+                    ButtonSegment(
+                      value: ReplySpeed.fast,
+                      icon: Icon(Icons.bolt),
+                      label: Text('Fast'),
+                    ),
+                    ButtonSegment(
+                      value: ReplySpeed.smart,
+                      icon: Icon(Icons.auto_awesome),
+                      label: Text('Smart'),
+                    ),
+                  ],
+                  selected: {widget.replySpeed},
+                  onSelectionChanged: (s) {
+                    widget.onReplySpeedChanged(s.first);
+                    setSheetState(() {});
+                  },
+                ),
+                const SizedBox(height: 16),
                 DropdownButtonFormField<String>(
                   initialValue: widget.language.id,
                   decoration: const InputDecoration(
@@ -1392,11 +1468,12 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final isBusy = _isThinking || _isSynthesizing || _isTranscribing;
     final activeColor = _isRecording
         ? Colors.redAccent
         : _isSpeaking
             ? cs.primary
-            : (_isThinking || _isTranscribing)
+            : isBusy
                 ? cs.tertiary
                 : _handsFreeMode
                     ? Colors.teal
@@ -1404,13 +1481,15 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
 
     final statusLabel = _isRecording
         ? 'Listening…'
-        : (_isTranscribing || _isThinking)
-            ? 'Thinking…'
-            : _isSpeaking
-                ? 'Speaking…'
-                : _handsFreeMode
-                    ? (_isMuted ? 'Muted' : 'Listening…')
-                    : 'Tap orb to start Live voice';
+        : _isTranscribing
+            ? 'Transcribing…'
+            : (_isThinking || _isSynthesizing)
+                ? 'Thinking…'
+                : _isSpeaking
+                    ? 'Speaking…'
+                    : _handsFreeMode
+                        ? (_isMuted ? 'Muted' : 'Listening…')
+                        : 'Tap orb to start Live voice';
 
     final outerOrbSize = _isRecording
         ? 162.0 + (_micLevel * 28.0)
@@ -1459,7 +1538,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                       });
                     }
                     _stopAllAudio();
-                  } else if (_handsFreeMode && !_isThinking && !_isTranscribing) {
+                  } else if (_handsFreeMode && !isBusy) {
                     _scheduleNextHandsFreeListen(delayMs: 180);
                   }
                 },
@@ -1478,7 +1557,6 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
             ],
           ),
         ),
-        // Compact Language Selector Row
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
           child: Row(
@@ -1527,9 +1605,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   GestureDetector(
-                    onTap: (_isThinking || _isTranscribing)
-                        ? null
-                        : _toggleRecording,
+                    onTap: isBusy ? null : _toggleRecording,
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 140),
                       width: outerOrbSize,
@@ -1563,7 +1639,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                               ),
                             ],
                           ),
-                          child: (_isThinking || _isTranscribing)
+                          child: isBusy
                               ? const Padding(
                                   padding: EdgeInsets.all(28),
                                   child: CircularProgressIndicator(
@@ -1573,7 +1649,9 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                                 )
                               : Icon(
                                   _isRecording
-                                      ? (_handsFreeMode ? Icons.hearing : Icons.stop)
+                                      ? (_handsFreeMode
+                                          ? Icons.hearing
+                                          : Icons.stop)
                                       : _isSpeaking
                                           ? Icons.graphic_eq
                                           : Icons.mic_none,
@@ -1621,7 +1699,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                           _showTranscript ? 'Hide transcript' : 'Transcript',
                         ),
                       ),
-                      if (_sessionActive && !_isThinking && !_isTranscribing)
+                      if (_sessionActive && !isBusy)
                         TextButton.icon(
                           onPressed: _replayLatest,
                           icon: const Icon(Icons.replay, size: 18),
@@ -1678,7 +1756,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                         ),
                       ActionChip(
                         label: const Text('Quiz me'),
-                        onPressed: (_isThinking || _isTranscribing)
+                        onPressed: isBusy
                             ? null
                             : () => _sendToBuddy(
                                   'Ask me 1 quick active-recall question on ${widget.currentTopic}.',
@@ -1687,7 +1765,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                       ),
                       ActionChip(
                         label: const Text('Explain simply'),
-                        onPressed: (_isThinking || _isTranscribing)
+                        onPressed: isBusy
                             ? null
                             : () => _sendToBuddy(
                                   'Explain ${widget.currentTopic} in 2–3 simple lines with one example and key formula.',
@@ -1696,7 +1774,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                       ),
                       ActionChip(
                         label: const Text('Keep me going'),
-                        onPressed: (_isThinking || _isTranscribing)
+                        onPressed: isBusy
                             ? null
                             : () => _sendToBuddy(
                                   'I am losing focus. Motivate me for the next 5 minutes.',
@@ -1717,7 +1795,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
               Expanded(
                 child: TextField(
                   controller: _chatController,
-                  enabled: !_isThinking && !_isTranscribing,
+                  enabled: !isBusy,
                   textInputAction: TextInputAction.send,
                   decoration: InputDecoration(
                     hintText: 'Or type quietly…',
@@ -1729,9 +1807,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
                     ),
                   ),
                   onSubmitted: (val) {
-                    if (_isThinking || _isTranscribing || val.trim().isEmpty) {
-                      return;
-                    }
+                    if (isBusy || val.trim().isEmpty) return;
                     _sendToBuddy(val, spokenMode: false);
                     _chatController.clear();
                   },
@@ -1739,7 +1815,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
               ),
               const SizedBox(width: 8),
               IconButton.filled(
-                onPressed: (_isThinking || _isTranscribing)
+                onPressed: isBusy
                     ? null
                     : () {
                         final text = _chatController.text;
@@ -1758,7 +1834,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
 }
 
 // ============================================================================
-// TAB 2: HOMEWORK / SYLLABUS SCANNER (GEMINI 3.5 FLASH LITE) & TOPIC TRACKER
+// TAB 2: HOMEWORK / SYLLABUS SCANNER (GEMINI HELIUM) & TOPIC TRACKER
 // ============================================================================
 class SyllabusTab extends StatefulWidget {
   final GeminiStudyService geminiScanner;
@@ -2127,4 +2203,16 @@ class TimetableTab extends StatelessWidget {
       },
     );
   }
+}
+
+class _PendingSpeechClip {
+  final String text;
+  final String locale;
+  final Future<Uint8List?> audioFuture;
+
+  const _PendingSpeechClip({
+    required this.text,
+    required this.locale,
+    required this.audioFuture,
+  });
 }

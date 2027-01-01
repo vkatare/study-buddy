@@ -1,5 +1,7 @@
 enum VoiceMode { geminiHd, instant }
 
+enum ReplySpeed { fast, smart }
+
 class StudyLanguage {
   final String id; // auto, en-IN, hinglish, hi-IN, mr-IN, ta-IN
   final String label;
@@ -31,12 +33,13 @@ class StudyLanguage {
     ttsCode: 'en-IN',
   );
 
+  // Roman-script Hinglish is pronounced cleanly with en-IN TTS instead of hi-IN.
   static const hinglish = StudyLanguage(
     id: 'hinglish',
     label: 'Hinglish',
     sttCode: 'hi-IN',
     sttMode: 'codemix',
-    ttsCode: 'hi-IN',
+    ttsCode: 'en-IN',
   );
 
   static const hindi = StudyLanguage(
@@ -124,7 +127,7 @@ class StudyTopic {
   final String chapter;
   final List<String> subtopics;
   final bool isCompleted;
-  // Saved once from Gemini 3.5 Flash Lite photo/PDF scan so files are never re-sent
+  // Saved once from Gemini Helium photo/PDF scan so files are never re-sent
   final String extractedNotes;
   final List<String> equations;
   final List<String> diagramDescriptions;

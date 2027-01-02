@@ -367,6 +367,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
   final List<_PendingSpeechClip> _audioQueue = [];
   bool _isPlayingQueue = false;
   bool _replyStreamDone = true;
+  Uint8List? _lastFailedAudioBytes;
 
   static const _personas = [
     'Friendly Classmate',
@@ -407,7 +408,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Paste your Gemini API key below. You can also paste multiple keys separated by commas so the app auto-switches if one runs out of quota.',
+              'Paste your Gemini API key below. Keys are stored on this device and sent via the x-goog-api-key header (never in URLs). You can separate multiple keys with commas to auto-switch on 429 quota limits.',
             ),
             const SizedBox(height: 12),
             TextField(
@@ -415,7 +416,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
               maxLines: 2,
               decoration: const InputDecoration(
                 labelText: 'Gemini API Key(s)',
-                hintText: 'AIzaSy...',
+                hintText: 'Paste your Gemini API key',
                 border: OutlineInputBorder(),
               ),
             ),
@@ -479,9 +480,9 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     _tts.setCancelHandler(() {
       if (mounted) setState(() => _isSpeaking = false);
     });
-    _tts.setErrorHandler((msg) {
+    _tts.setErrorHandler((_) {
       if (mounted) setState(() => _isSpeaking = false);
-      debugPrint('Fallback TTS error: $msg');
+      debugPrint('Fallback TTS error occurred.');
     });
 
     _playerStateSub = _audioPlayer.onPlayerStateChanged.listen((state) {
@@ -577,6 +578,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     await _stopHandsFreeMode();
     await _stopAllAudio();
     if (!mounted) return;
+    _lastFailedAudioBytes = null;
     setState(() {
       _isRecording = false;
       _micLevel = 0.0;
@@ -683,7 +685,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
 
     final started = await _recorder.startRecording(
       enableVad: true,
-      silenceDuration: const Duration(milliseconds: 550),
+      silenceDuration: const Duration(milliseconds: 420),
       minSpeechRms: 0.016,
       onLevelChanged: (level) {
         if (!mounted || !_isRecording) return;
@@ -763,8 +765,42 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     unawaited(Future<void>.microtask(() => widget.onMessagesAdded(messages)));
   }
 
-  Future<void> _finishRecordingAndSend({bool fromHandsFree = false}) async {
-    if (!_isRecording) return;
+  String _formatUiError(Object error) {
+    if (error is StudyApiException) return error.message;
+    final lower = error.runtimeType.toString().toLowerCase();
+    if (lower.contains('timeout')) {
+      return 'Gemini took too long to respond. Check your connection and try again.';
+    }
+    if (lower.contains('socket') || lower.contains('client')) {
+      return "Can't reach Gemini right now. Check your internet connection or Private DNS and try again.";
+    }
+    return 'Something went wrong. Please try again.';
+  }
+
+  void _showErrorSnackBar(String message, {VoidCallback? onRetry}) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.clearSnackBars();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 6),
+        action: onRetry != null
+            ? SnackBarAction(
+                label: 'Retry',
+                onPressed: onRetry,
+              )
+            : null,
+      ),
+    );
+  }
+
+  Future<void> _finishRecordingAndSend({
+    bool fromHandsFree = false,
+    Uint8List? retryWavBytes,
+  }) async {
+    if (retryWavBytes == null && !_isRecording) return;
     setState(() {
       _isRecording = false;
       _micLevel = 0.0;
@@ -777,9 +813,10 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
     unawaited(_stopAllAudio());
     final token = _turnToken;
     final turnSw = Stopwatch()..start();
+    Uint8List? wavBytes = retryWavBytes;
 
     try {
-      final wavBytes = await _recorder.stopAndBuildWav();
+      wavBytes ??= await _recorder.stopAndBuildWav();
       if (wavBytes == null || wavBytes.length < 400) {
         if (mounted && token == _turnToken) {
           setState(() => _isThinking = false);
@@ -823,23 +860,29 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
             rawBuf.write(evt.text);
             final rawStr = rawBuf.toString();
             final replyMatch = RegExp(
-              r'REPLY:\s*([\s\S]+)',
+              r'REPLY:\s*([\s\S]*?)(?=\r?\n\s*HEARD:|$)',
               caseSensitive: false,
             ).firstMatch(rawStr);
             if (replyMatch != null) {
-              final currentReply = replyMatch.group(1)!;
+              // Strip any partial trailing "\nHEARD:" prefix while streaming
+              final currentReply = replyMatch
+                  .group(1)!
+                  .replaceFirst(
+                    RegExp(r'\r?\n\s*H(?:E(?:A(?:R(?:D:?)?)?)?)?$', caseSensitive: false),
+                    '',
+                  );
               if (_showTranscript) {
                 _latestReply = currentReply.trim();
                 setState(() {});
               }
               if (!_isMuted && !startedFirstChunk) {
-                final endIdx = _findFirstSentenceEnd(currentReply);
+                final endIdx = _findFirstSpeechBreak(currentReply);
                 if (endIdx > 0) {
-                  final firstSentence = currentReply.substring(0, endIdx).trim();
-                  if (firstSentence.isNotEmpty) {
+                  final firstChunk = currentReply.substring(0, endIdx).trim();
+                  if (firstChunk.isNotEmpty) {
                     startedFirstChunk = true;
                     sentCharCount = endIdx;
-                    _enqueueSpeechChunk(firstSentence, token, finalLocale);
+                    _enqueueSpeechChunk(firstChunk, token, finalLocale);
                   }
                 }
               }
@@ -848,6 +891,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
 
           case 'done':
             _replyStreamDone = true;
+            _lastFailedAudioBytes = null;
             finalLocale = evt.languageCode;
             _lastDetectedLanguageCode = finalLocale;
             final rawText =
@@ -874,7 +918,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
               caseSensitive: false,
             ).firstMatch(rawText);
             final replyMatch = RegExp(
-              r'REPLY:\s*([\s\S]+)',
+              r'REPLY:\s*([\s\S]*?)(?=\r?\n\s*HEARD:|$)',
               caseSensitive: false,
             ).firstMatch(rawText);
 
@@ -939,27 +983,44 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
       }
     } catch (e) {
       _replyStreamDone = true;
+      final friendlyMsg = _formatUiError(e);
+      if (wavBytes != null && wavBytes.length >= 400) {
+        _lastFailedAudioBytes = wavBytes;
+      }
+      final retryClip = _lastFailedAudioBytes;
       if (mounted && token == _turnToken) {
         setState(() {
+          _isRecording = false;
+          _micLevel = 0.0;
           _isTranscribing = false;
           _isThinking = false;
           _isSynthesizing = false;
-          if (fromHandsFree) _handsFreeMode = false;
+          _handsFreeMode = false;
+          _latestReply = friendlyMsg;
         });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Voice error: $e')),
+        _showErrorSnackBar(
+          friendlyMsg,
+          onRetry: retryClip != null
+              ? () => unawaited(
+                    _finishRecordingAndSend(
+                      fromHandsFree: fromHandsFree,
+                      retryWavBytes: retryClip,
+                    ),
+                  )
+              : null,
         );
       }
     }
   }
 
-  /// Finds the end of the first full sentence (>= 18 chars) while skipping
-  /// abbreviations (e.g., Dr., Fig., vs.) and decimal numbers (3.14).
-  int _findFirstSentenceEnd(String text) {
-    final re = RegExp(r'[.!?।](?:\s+|$)');
-    for (final m in re.allMatches(text)) {
+  /// Finds the earliest natural speech break so TTS starts downloading ASAP:
+  /// - A full sentence boundary (. ! ? ।) at >= 10 chars (skipping abbreviations & decimals), OR
+  /// - A natural clause pause (, ; : —) at >= 16 chars so single-sentence replies still overlap.
+  int _findFirstSpeechBreak(String text) {
+    final sentenceRe = RegExp(r'[.!?।](?:\s+|$)');
+    for (final m in sentenceRe.allMatches(text)) {
       final idx = m.start;
-      if (idx < 18) continue;
+      if (idx < 10) continue;
       final before = text.substring(0, idx).toLowerCase();
       if (RegExp(
         r'(?:\be\.g|\bi\.e|\bdr|\bmr|\bmrs|\bms|\bprof|\bfig|\bno|\bvs|\bapprox|\bst|\betc)$',
@@ -974,6 +1035,11 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
         continue;
       }
       return m.end;
+    }
+
+    final clauseRe = RegExp(r'[,;:—](?:\s+|$)');
+    for (final m in clauseRe.allMatches(text)) {
+      if (m.start >= 16) return m.end;
     }
     return -1;
   }
@@ -1073,7 +1139,7 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
         await _tts.speak(clip.text);
       }
     } catch (e) {
-      debugPrint('Speech playback error: $e');
+      debugPrint('Speech playback error (${e.runtimeType})');
     } finally {
       _isPlayingQueue = false;
       if (mounted &&
@@ -1199,13 +1265,13 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
             if (_showTranscript) setState(() {});
 
             if (spokenMode && !_isMuted && !startedFirstChunk) {
-              final endIdx = _findFirstSentenceEnd(currentReply);
+              final endIdx = _findFirstSpeechBreak(currentReply);
               if (endIdx > 0) {
-                final firstSentence = currentReply.substring(0, endIdx).trim();
-                if (firstSentence.isNotEmpty) {
+                final firstChunk = currentReply.substring(0, endIdx).trim();
+                if (firstChunk.isNotEmpty) {
                   startedFirstChunk = true;
                   sentCharCount = endIdx;
-                  _enqueueSpeechChunk(firstSentence, token, finalLocale);
+                  _enqueueSpeechChunk(firstChunk, token, finalLocale);
                 }
               }
             }
@@ -1271,13 +1337,27 @@ class _FocusBuddyTabState extends State<FocusBuddyTab>
       }
     } catch (e) {
       _replyStreamDone = true;
+      final friendlyMsg = _formatUiError(e);
       if (mounted && token == _turnToken) {
         setState(() {
+          _isRecording = false;
+          _micLevel = 0.0;
+          _isTranscribing = false;
           _isThinking = false;
           _isSynthesizing = false;
           _handsFreeMode = false;
-          _latestReply = 'Connection error: $e';
+          _latestReply = friendlyMsg;
         });
+        _showErrorSnackBar(
+          friendlyMsg,
+          onRetry: () => unawaited(
+            _sendToBuddy(
+              trimmed,
+              spokenMode: spokenMode,
+              detectedLanguageCode: detectedLanguageCode,
+            ),
+          ),
+        );
       }
     }
   }
@@ -1917,9 +1997,17 @@ class _SyllabusTabState extends State<SyllabusTab> {
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Scan error: $e')),
-        );
+        final msg = e is StudyApiException
+            ? e.message
+            : 'Could not scan that file right now. Check your connection and try again.';
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(msg),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
       }
     } finally {
       if (mounted) setState(() => _isScanning = false);

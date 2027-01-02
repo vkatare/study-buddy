@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'models.dart';
+import 'net_error_stub.dart' if (dart.library.io) 'net_error_io.dart';
 
 class SttResult {
   final String transcript;
@@ -119,8 +120,15 @@ class VoiceTurnMeta {
 class StudyApiException implements Exception {
   final String message;
   final int statusCode;
+  final bool isNetworkError;
+  final bool isRetryable;
 
-  const StudyApiException(this.message, [this.statusCode = 500]);
+  const StudyApiException(
+    this.message, [
+    this.statusCode = 500,
+    this.isNetworkError = false,
+    this.isRetryable = false,
+  ]);
 
   @override
   String toString() => message;
@@ -143,6 +151,12 @@ class StudyApiService {
   static const String _ttsModel = 'gemini-3.8-flash-lite-tts';
   static const String _interactionsUrl =
       'https://generativelanguage.googleapis.com/v1beta/interactions';
+  static final Uri _interactionsUri = Uri.parse(_interactionsUrl);
+
+  static const Duration _requestTimeout = Duration(seconds: 25);
+  static const Duration _scanTimeout = Duration(seconds: 40);
+  static const Duration _streamConnectTimeout = Duration(seconds: 25);
+  static const Duration _streamIdleTimeout = Duration(seconds: 30);
 
   static String _cachedRawKeys = '';
   static bool _loadedFromPrefs = false;
@@ -190,8 +204,193 @@ class StudyApiService {
     return keys.isNotEmpty;
   }
 
-  Uri _interactionsUri(String apiKey) =>
-      Uri.parse(_interactionsUrl).replace(queryParameters: {'key': apiKey});
+  Map<String, String> _authHeaders(
+    String apiKey, {
+    bool streaming = false,
+  }) =>
+      {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+        if (streaming) 'Accept': 'text/event-stream',
+      };
+
+  static String _redactSensitive(String input) {
+    return input
+        .replaceAll(RegExp(r'AIza[0-9A-Za-z_\-]{8,}'), '[REDACTED]')
+        .replaceAllMapped(
+          RegExp(r'([?&]key=)[^&\s\x27")]+', caseSensitive: false),
+          (m) => '${m.group(1)}[REDACTED]',
+        )
+        .replaceAll(
+          RegExp(r'x-goog-api-key[:=]\s*[^\s,;]+', caseSensitive: false),
+          'x-goog-api-key: [REDACTED]',
+        )
+        .replaceAll(RegExp(r'https?://\S+'), '[URL]');
+  }
+
+  static bool _isConnectivityMessage(String raw) {
+    final lower = raw.toLowerCase();
+    return lower.contains('failed host lookup') ||
+        lower.contains('no address associated with hostname') ||
+        lower.contains('socketexception') ||
+        lower.contains('errno = 7') ||
+        lower.contains('network is unreachable') ||
+        lower.contains('software caused connection abort') ||
+        lower.contains('connection refused') ||
+        lower.contains('connection reset') ||
+        lower.contains('connection closed') ||
+        lower.contains('handshake') ||
+        lower.contains('failed to fetch') ||
+        lower.contains('xmlhttprequest error');
+  }
+
+  StudyApiException _mapNetworkException(Object error) {
+    if (error is StudyApiException) return error;
+
+    if (error is TimeoutException) {
+      return const StudyApiException(
+        'Gemini took too long to respond. Check your connection and try again.',
+        408,
+        true,
+        true,
+      );
+    }
+
+    if (isPlatformSocketException(error)) {
+      return const StudyApiException(
+        "Can't reach Gemini right now. Check your internet connection or Private DNS and try again.",
+        0,
+        true,
+        true,
+      );
+    }
+
+    if (error is http.ClientException) {
+      // Inspect only the message text; never expose error.uri or raw toString().
+      if (_isConnectivityMessage(error.message)) {
+        return const StudyApiException(
+          "Can't reach Gemini right now. Check your internet connection or Private DNS and try again.",
+          0,
+          true,
+          true,
+        );
+      }
+      return const StudyApiException(
+        'Network connection to Gemini was interrupted. Please try again.',
+        0,
+        true,
+        true,
+      );
+    }
+
+    if (_isConnectivityMessage(error.runtimeType.toString())) {
+      return const StudyApiException(
+        "Can't reach Gemini right now. Check your internet connection or Private DNS and try again.",
+        0,
+        true,
+        true,
+      );
+    }
+
+    return const StudyApiException(
+      'Unable to reach Gemini right now. Please try again.',
+      500,
+      false,
+      true,
+    );
+  }
+
+  StudyApiException _mapHttpError(
+    int statusCode,
+    String responseBody, {
+    String context = 'Gemini',
+  }) {
+    String serverStatus = '';
+    String serverMsgLower = '';
+    try {
+      final raw = jsonDecode(responseBody);
+      if (raw is Map && raw['error'] is Map) {
+        final err = raw['error'] as Map;
+        if (err['status'] is String) {
+          serverStatus = (err['status'] as String).toUpperCase();
+        }
+        if (err['message'] is String) {
+          serverMsgLower = _redactSensitive(err['message'] as String).toLowerCase();
+        }
+      }
+    } catch (_) {}
+
+    if (statusCode == 429 || serverStatus == 'RESOURCE_EXHAUSTED') {
+      return const StudyApiException(
+        'Gemini quota limit reached (429). Wait a minute or switch keys using the Key icon.',
+        429,
+        false,
+        true,
+      );
+    }
+
+    final isKeyIssue = statusCode == 401 ||
+        statusCode == 403 ||
+        serverStatus == 'PERMISSION_DENIED' ||
+        serverStatus == 'UNAUTHENTICATED' ||
+        serverMsgLower.contains('api key not valid') ||
+        serverMsgLower.contains('api_key_invalid') ||
+        serverMsgLower.contains('api key expired');
+    if (isKeyIssue) {
+      return StudyApiException(
+        'API key is invalid or restricted ($statusCode). Tap the Key icon to update it.',
+        statusCode,
+      );
+    }
+
+    if (statusCode == 404 || serverStatus == 'NOT_FOUND') {
+      return StudyApiException(
+        '$context model or endpoint is unavailable (404). Please update the app.',
+        404,
+      );
+    }
+
+    if (statusCode == 400) {
+      return StudyApiException(
+        "$context couldn't process that request (400). Please try again.",
+        400,
+      );
+    }
+
+    if (statusCode >= 500 && statusCode < 600) {
+      return StudyApiException(
+        'Gemini is temporarily busy ($statusCode). Please try again in a moment.',
+        statusCode,
+        false,
+        true,
+      );
+    }
+
+    return StudyApiException(
+      '$context request failed ($statusCode). Please try again.',
+      statusCode,
+    );
+  }
+
+  String _sanitizeStreamEventError(dynamic errObj, String fallback) {
+    if (errObj is Map) {
+      final status = (errObj['status'] is String)
+          ? (errObj['status'] as String).toUpperCase()
+          : '';
+      final msg = (errObj['message'] is String)
+          ? _redactSensitive(errObj['message'] as String).toLowerCase()
+          : '';
+      if (status == 'RESOURCE_EXHAUSTED' || msg.contains('quota')) {
+        return 'Gemini quota limit reached (429). Wait a minute or switch keys using the Key icon.';
+      }
+      if (status == 'PERMISSION_DENIED' ||
+          msg.contains('api key') ||
+          msg.contains('api_key')) {
+        return 'API key is invalid or restricted. Tap the Key icon to update it.';
+      }
+    }
+    return fallback;
+  }
 
   String resolveUrl(String path) => path;
 
@@ -283,19 +482,23 @@ class StudyApiService {
       ..writeln(_personaInstruction(persona))
       ..writeln(_languageInstruction(language, detectedLanguageCode))
       ..writeln(
-        'Proofread your response internally before replying so there are zero spelling errors, grammatical mistakes, or cut-off sentences.',
+        'Use accurate spelling, clean grammar, and complete sentences.',
       )
       ..writeln('Current Study Topic: $currentTopic');
 
-    if (extractedNotes.trim().isNotEmpty) {
+    final notes = extractedNotes.trim();
+    if (notes.isNotEmpty) {
+      final scopedNotes = (spokenMode && notes.length > 1200)
+          ? '${notes.substring(0, 1200)}…'
+          : notes;
       buf
-        ..writeln('\nReference Material from Student\'s Uploaded Notes/Homework:')
-        ..writeln(extractedNotes.trim());
+        ..writeln('\nReference Notes:')
+        ..writeln(scopedNotes);
     }
 
     if (spokenMode) {
       buf.writeln(
-        '\nSPOKEN VOICE MODE: Reply in 1 to 2 very short, complete, grammatically correct sentences (maximum 25 words total, around 120 characters) written to be read aloud naturally. Do not use Markdown, bullet points, asterisks, URLs, citation brackets, or raw LaTeX. Spell out formulas and symbols in plain spoken words (for example, say "x squared" instead of "x^2").',
+        '\nSPOKEN VOICE MODE: Reply in 1 to 2 very short, complete sentences (max 22 words total). Start with a brief, natural opening clause (2 to 5 words) followed by the main point so speech starts immediately. No Markdown, bullets, asterisks, URLs, or LaTeX. Speak symbols in plain words (e.g., "x squared").',
       );
     } else {
       buf.writeln(
@@ -336,12 +539,13 @@ class StudyApiService {
   }
 
   Future<Map<String, dynamic>> _createInteraction(
-    Map<String, dynamic> payload,
-  ) async {
+    Map<String, dynamic> payload, {
+    Duration timeout = _requestTimeout,
+  }) async {
     final keys = await getAvailableKeys();
     if (keys.isEmpty) {
       throw const StudyApiException(
-        'No Gemini API key set. Tap the Key icon in the top bar to paste your API key.',
+        'No Gemini API key set. Tap the Key icon in the top bar to add your API key.',
         401,
       );
     }
@@ -351,43 +555,55 @@ class StudyApiService {
       final idx = (_activeKeyIndex + attempt) % keys.length;
       final apiKey = keys[idx];
 
-      final response = await _client.post(
-        _interactionsUri(apiKey),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode(payload),
-      );
-
-      Map<String, dynamic> decoded = {};
+      final http.Response response;
       try {
-        final raw = jsonDecode(response.body);
-        if (raw is Map<String, dynamic>) decoded = raw;
-      } catch (_) {}
+        response = await _client
+            .post(
+              _interactionsUri,
+              headers: _authHeaders(apiKey),
+              body: jsonEncode(payload),
+            )
+            .timeout(timeout);
+      } catch (e) {
+        final mapped = _mapNetworkException(e);
+        debugPrint(
+          '[StudyBuddy Net] Interaction error (status=${mapped.statusCode}, network=${mapped.isNetworkError})',
+        );
+        throw mapped;
+      }
 
       if (response.statusCode >= 200 && response.statusCode < 300) {
         _activeKeyIndex = idx;
-        return decoded;
+        try {
+          final raw = jsonDecode(response.body);
+          if (raw is Map<String, dynamic>) return raw;
+        } on FormatException {
+          throw const StudyApiException(
+            'Gemini returned an unreadable response. Please try again.',
+            502,
+            false,
+            true,
+          );
+        }
+        return {};
       }
 
-      final errObj = decoded['error'];
-      final rawMsg = (errObj is Map && errObj['message'] is String)
-          ? errObj['message'] as String
-          : 'Gemini API request failed (${response.statusCode}).';
-
+      final mappedHttp = _mapHttpError(response.statusCode, response.body);
+      debugPrint('[StudyBuddy Net] Interaction HTTP ${response.statusCode}');
       if (response.statusCode == 429) {
-        lastError = const StudyApiException(
-          'API Quota exceeded (429). Tap the Key icon in the top bar to switch to another Gemini API key.',
-          429,
-        );
+        lastError = mappedHttp;
         continue;
       }
 
-      throw StudyApiException(rawMsg, response.statusCode);
+      throw mappedHttp;
     }
 
     throw lastError ??
         const StudyApiException(
-          'All configured Gemini API keys hit quota limits.',
+          'All configured Gemini API keys hit quota limits. Wait a minute or update your key.',
           429,
+          false,
+          true,
         );
   }
 
@@ -528,7 +744,7 @@ Extract all distinct chapters or study topics into the required JSON schema.
         'thinking_level': 'low',
       },
       'store': false,
-    });
+    }, timeout: _scanTimeout);
 
     final rawText = _extractInteractionText(data).trim();
     Map<String, dynamic> parsed = {};
@@ -670,7 +886,7 @@ Extract all distinct chapters or study topics into the required JSON schema.
       'input': _buildInteractionInput(
         history,
         userMessage,
-        maxHistory: spokenMode ? 6 : 10,
+        maxHistory: spokenMode ? 4 : 10,
       ),
       'generation_config': {
         'thinking_level': spokenMode ? 'minimal' : 'low',
@@ -686,14 +902,24 @@ Extract all distinct chapters or study topics into the required JSON schema.
       final idx = (_activeKeyIndex + attempt) % keys.length;
       final apiKey = keys[idx];
 
-      final request = http.Request('POST', _interactionsUri(apiKey))
-        ..headers.addAll({
-          'Content-Type': 'application/json',
-          'Accept': 'text/event-stream',
-        })
+      final request = http.Request('POST', _interactionsUri)
+        ..headers.addAll(_authHeaders(apiKey, streaming: true))
         ..body = bodyJson;
 
-      final candidateResponse = await _client.send(request);
+      final http.StreamedResponse candidateResponse;
+      try {
+        candidateResponse = await _client.send(request).timeout(
+              _streamConnectTimeout,
+            );
+      } catch (e) {
+        final mapped = _mapNetworkException(e);
+        debugPrint(
+          '[StudyBuddy Net] Text stream connect error (status=${mapped.statusCode}, network=${mapped.isNetworkError})',
+        );
+        yield ChatStreamEvent(type: 'error', error: mapped.message);
+        return;
+      }
+
       if (candidateResponse.statusCode >= 200 &&
           candidateResponse.statusCode < 300) {
         _activeKeyIndex = idx;
@@ -701,22 +927,20 @@ Extract all distinct chapters or study topics into the required JSON schema.
         break;
       }
 
-      final errBody = await candidateResponse.stream.bytesToString();
+      String errBody = '';
+      try {
+        errBody = await candidateResponse.stream
+            .bytesToString()
+            .timeout(_requestTimeout);
+      } catch (_) {}
+      debugPrint(
+        '[StudyBuddy Net] Text stream HTTP ${candidateResponse.statusCode}',
+      );
+      final mappedHttp = _mapHttpError(candidateResponse.statusCode, errBody);
+      lastErrorMessage = mappedHttp.message;
       if (candidateResponse.statusCode == 429) {
-        lastErrorMessage =
-            'API Quota exceeded (429). Tap the Key icon in the top bar to switch to another Gemini API key.';
         continue;
       }
-
-      lastErrorMessage = 'Gemini stream failed (${candidateResponse.statusCode}).';
-      try {
-        final raw = jsonDecode(errBody);
-        if (raw is Map &&
-            raw['error'] is Map &&
-            raw['error']['message'] is String) {
-          lastErrorMessage = raw['error']['message'] as String;
-        }
-      } catch (_) {}
       break;
     }
 
@@ -731,37 +955,51 @@ Extract all distinct chapters or study topics into the required JSON schema.
     lastTtftMs = 0;
     lastLlmMs = 0;
 
-    await for (final line in response.stream
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())) {
-      if (!line.startsWith('data:')) continue;
-      final jsonStr = line.substring(5).trim();
-      if (jsonStr.isEmpty || jsonStr == '[DONE]') continue;
+    try {
+      await for (final line in response.stream
+          .timeout(_streamIdleTimeout)
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())) {
+        if (!line.startsWith('data:')) continue;
+        final jsonStr = line.substring(5).trim();
+        if (jsonStr.isEmpty || jsonStr == '[DONE]') continue;
 
-      try {
-        final event = jsonDecode(jsonStr) as Map<String, dynamic>;
-        final eventType = event['event_type'] as String?;
-        if (eventType == 'step.delta') {
-          final delta = event['delta'];
-          if (delta is Map && delta['type'] == 'text' && delta['text'] is String) {
-            final text = delta['text'] as String;
-            if (text.isNotEmpty) {
-              if (lastTtftMs == 0) lastTtftMs = sw.elapsedMilliseconds;
-              fullReply.write(text);
-              yield ChatStreamEvent(type: 'delta', text: text);
+        try {
+          final event = jsonDecode(jsonStr) as Map<String, dynamic>;
+          final eventType = event['event_type'] as String?;
+          if (eventType == 'step.delta') {
+            final delta = event['delta'];
+            if (delta is Map &&
+                delta['type'] == 'text' &&
+                delta['text'] is String) {
+              final text = delta['text'] as String;
+              if (text.isNotEmpty) {
+                if (lastTtftMs == 0) lastTtftMs = sw.elapsedMilliseconds;
+                fullReply.write(text);
+                yield ChatStreamEvent(type: 'delta', text: text);
+              }
             }
+          } else if (eventType == 'error' || eventType == 'interaction.failed') {
+            streamError = _sanitizeStreamEventError(
+              event['error'],
+              'Gemini stream encountered an error. Please try again.',
+            );
           }
-        } else if (eventType == 'error' || eventType == 'interaction.failed') {
-          final err = event['error'];
-          if (err is Map && err['message'] is String) {
-            streamError = err['message'] as String;
-          } else {
-            streamError = 'Gemini stream encountered an error.';
-          }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
+    } catch (e) {
+      final mapped = _mapNetworkException(e);
+      debugPrint(
+        '[StudyBuddy Net] Text stream read error (status=${mapped.statusCode}, network=${mapped.isNetworkError})',
+      );
+      if (fullReply.isEmpty) {
+        yield ChatStreamEvent(type: 'error', error: mapped.message);
+        return;
+      }
+      streamError = mapped.message;
+    } finally {
+      sw.stop();
     }
-    sw.stop();
     lastLlmMs = sw.elapsedMilliseconds;
     debugPrint(
       '[StudyBuddy Timing] LLM TTFT=${lastTtftMs}ms total=${lastLlmMs}ms (model=$selectedModel, thinking=${spokenMode ? "minimal" : "low"})',
@@ -780,10 +1018,9 @@ Extract all distinct chapters or study topics into the required JSON schema.
     );
   }
 
-  /// Direct single-call audio-to-text tutor turn on `gemini-helium` using
-  /// `thinking_level: "minimal"`. Eliminates the separate STT HTTP round-trip
-  /// (saving ~1.5-2.5s per voice turn) while keeping exact transcripts via
-  /// the HEARD/REPLY format.
+  /// Direct single-call audio-to-text tutor turn using `thinking_level: "minimal"`.
+  /// Emits `REPLY:` BEFORE `HEARD:` so TTS can start speaking immediately while
+  /// the transcript finishes generating.
   Stream<ChatStreamEvent> streamAudioTutorReply({
     required Uint8List audioBytes,
     required String mimeType,
@@ -822,13 +1059,13 @@ $baseSystem
 AUDIO TURN FORMAT (STRICT):
 Listen to the student's audio clip carefully.
 - If there is only silence or background noise with no intelligible speech, output exactly: SILENCE
-- Otherwise output exactly two lines:
+- Otherwise output REPLY FIRST so voice playback starts instantly, then HEARD on the second line:
+REPLY: <1 to 2 very short, grammatically correct sentences under 22 words>
 HEARD: <exact words the student said, clean Roman script for Hinglish>
-REPLY: <1 to 2 very short, complete, grammatically correct sentences under 25 words>
 ''';
 
-    final trimmed = history.length > 6
-        ? history.sublist(history.length - 6)
+    final trimmed = history.length > 4
+        ? history.sublist(history.length - 4)
         : history;
     final input = <Map<String, dynamic>>[];
     for (final msg in trimmed) {
@@ -850,7 +1087,7 @@ REPLY: <1 to 2 very short, complete, grammatically correct sentences under 25 wo
         },
         {
           'type': 'text',
-          'text': 'Transcribe briefly as HEARD: and answer in under 25 words as REPLY:.',
+          'text': 'Reply first in under 22 words as REPLY:, then put the transcript on line 2 as HEARD:.',
         },
       ],
     });
@@ -873,14 +1110,24 @@ REPLY: <1 to 2 very short, complete, grammatically correct sentences under 25 wo
       final idx = (_activeKeyIndex + attempt) % keys.length;
       final apiKey = keys[idx];
 
-      final request = http.Request('POST', _interactionsUri(apiKey))
-        ..headers.addAll({
-          'Content-Type': 'application/json',
-          'Accept': 'text/event-stream',
-        })
+      final request = http.Request('POST', _interactionsUri)
+        ..headers.addAll(_authHeaders(apiKey, streaming: true))
         ..body = bodyJson;
 
-      final candidateResponse = await _client.send(request);
+      final http.StreamedResponse candidateResponse;
+      try {
+        candidateResponse = await _client.send(request).timeout(
+              _streamConnectTimeout,
+            );
+      } catch (e) {
+        final mapped = _mapNetworkException(e);
+        debugPrint(
+          '[StudyBuddy Net] Audio stream connect error (status=${mapped.statusCode}, network=${mapped.isNetworkError})',
+        );
+        yield ChatStreamEvent(type: 'error', error: mapped.message);
+        return;
+      }
+
       if (candidateResponse.statusCode >= 200 &&
           candidateResponse.statusCode < 300) {
         _activeKeyIndex = idx;
@@ -888,23 +1135,24 @@ REPLY: <1 to 2 very short, complete, grammatically correct sentences under 25 wo
         break;
       }
 
-      final errBody = await candidateResponse.stream.bytesToString();
+      String errBody = '';
+      try {
+        errBody = await candidateResponse.stream
+            .bytesToString()
+            .timeout(_requestTimeout);
+      } catch (_) {}
+      debugPrint(
+        '[StudyBuddy Net] Audio stream HTTP ${candidateResponse.statusCode}',
+      );
+      final mappedHttp = _mapHttpError(
+        candidateResponse.statusCode,
+        errBody,
+        context: 'Gemini voice',
+      );
+      lastErrorMessage = mappedHttp.message;
       if (candidateResponse.statusCode == 429) {
-        lastErrorMessage =
-            'API Quota exceeded (429). Tap the Key icon in the top bar to switch to another Gemini API key.';
         continue;
       }
-
-      lastErrorMessage =
-          'Gemini audio stream failed (${candidateResponse.statusCode}).';
-      try {
-        final raw = jsonDecode(errBody);
-        if (raw is Map &&
-            raw['error'] is Map &&
-            raw['error']['message'] is String) {
-          lastErrorMessage = raw['error']['message'] as String;
-        }
-      } catch (_) {}
       break;
     }
 
@@ -919,37 +1167,51 @@ REPLY: <1 to 2 very short, complete, grammatically correct sentences under 25 wo
     lastTtftMs = 0;
     lastLlmMs = 0;
 
-    await for (final line in response.stream
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())) {
-      if (!line.startsWith('data:')) continue;
-      final jsonStr = line.substring(5).trim();
-      if (jsonStr.isEmpty || jsonStr == '[DONE]') continue;
+    try {
+      await for (final line in response.stream
+          .timeout(_streamIdleTimeout)
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())) {
+        if (!line.startsWith('data:')) continue;
+        final jsonStr = line.substring(5).trim();
+        if (jsonStr.isEmpty || jsonStr == '[DONE]') continue;
 
-      try {
-        final event = jsonDecode(jsonStr) as Map<String, dynamic>;
-        final eventType = event['event_type'] as String?;
-        if (eventType == 'step.delta') {
-          final delta = event['delta'];
-          if (delta is Map && delta['type'] == 'text' && delta['text'] is String) {
-            final text = delta['text'] as String;
-            if (text.isNotEmpty) {
-              if (lastTtftMs == 0) lastTtftMs = sw.elapsedMilliseconds;
-              fullRaw.write(text);
-              yield ChatStreamEvent(type: 'delta', text: text);
+        try {
+          final event = jsonDecode(jsonStr) as Map<String, dynamic>;
+          final eventType = event['event_type'] as String?;
+          if (eventType == 'step.delta') {
+            final delta = event['delta'];
+            if (delta is Map &&
+                delta['type'] == 'text' &&
+                delta['text'] is String) {
+              final text = delta['text'] as String;
+              if (text.isNotEmpty) {
+                if (lastTtftMs == 0) lastTtftMs = sw.elapsedMilliseconds;
+                fullRaw.write(text);
+                yield ChatStreamEvent(type: 'delta', text: text);
+              }
             }
+          } else if (eventType == 'error' || eventType == 'interaction.failed') {
+            streamError = _sanitizeStreamEventError(
+              event['error'],
+              'Gemini voice stream encountered an error. Please try again.',
+            );
           }
-        } else if (eventType == 'error' || eventType == 'interaction.failed') {
-          final err = event['error'];
-          if (err is Map && err['message'] is String) {
-            streamError = err['message'] as String;
-          } else {
-            streamError = 'Gemini audio stream encountered an error.';
-          }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
+    } catch (e) {
+      final mapped = _mapNetworkException(e);
+      debugPrint(
+        '[StudyBuddy Net] Audio stream read error (status=${mapped.statusCode}, network=${mapped.isNetworkError})',
+      );
+      if (fullRaw.isEmpty) {
+        yield ChatStreamEvent(type: 'error', error: mapped.message);
+        return;
+      }
+      streamError = mapped.message;
+    } finally {
+      sw.stop();
     }
-    sw.stop();
     lastLlmMs = sw.elapsedMilliseconds;
     debugPrint(
       '[StudyBuddy Timing] Audio+LLM TTFT=${lastTtftMs}ms total=${lastLlmMs}ms (model=$selectedModel, thinking=minimal)',
@@ -1053,52 +1315,63 @@ REPLY: <1 to 2 very short, complete, grammatically correct sentences under 25 wo
       final ttsSw = Stopwatch()..start();
 
       try {
-        final response = await _client.post(
-          _interactionsUri(apiKey),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'model': _ttsModel,
-            'input': [
-              {
-                'type': 'text',
-                'text': cleanText,
-                'annotations': [
+        final response = await _client
+            .post(
+              _interactionsUri,
+              headers: _authHeaders(apiKey),
+              body: jsonEncode({
+                'model': _ttsModel,
+                'input': [
                   {
-                    'type': 'speech_metadata',
-                    'style': stylePrompt,
+                    'type': 'text',
+                    'text': cleanText,
+                    'annotations': [
+                      {
+                        'type': 'speech_metadata',
+                        'style': stylePrompt,
+                      },
+                    ],
                   },
                 ],
-              },
-            ],
-            'response_format': {'type': 'audio'},
-            'generation_config': {
-              'speech_config': [
-                {
-                  'language': localeHint,
-                  'voice': voiceName,
+                'response_format': {'type': 'audio'},
+                'generation_config': {
+                  'speech_config': [
+                    {
+                      'language': localeHint,
+                      'voice': voiceName,
+                    },
+                  ],
                 },
-              ],
-            },
-            'store': false,
-          }),
-        );
+                'store': false,
+              }),
+            )
+            .timeout(_requestTimeout);
         ttsSw.stop();
         lastTtsMs = ttsSw.elapsedMilliseconds;
 
         if (response.statusCode == 429) {
-          lastTtsError = 'Gemini TTS quota reached (429).';
+          lastTtsError = 'quota limit reached (429).';
+          debugPrint('[StudyBuddy Net] TTS HTTP 429');
           continue;
         }
 
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          lastTtsError =
-              'Gemini TTS failed (${response.statusCode}): ${response.body}';
-          debugPrint(lastTtsError);
+          final mappedHttp = _mapHttpError(
+            response.statusCode,
+            response.body,
+            context: 'Gemini TTS',
+          );
+          lastTtsError = mappedHttp.message;
+          debugPrint('[StudyBuddy Net] TTS HTTP ${response.statusCode}');
           return null;
         }
 
-        final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-        final b64 = _extractInteractionAudioBase64(decoded);
+        final decodedRaw = jsonDecode(response.body);
+        if (decodedRaw is! Map<String, dynamic>) {
+          lastTtsError = 'Gemini TTS returned an unexpected response.';
+          return null;
+        }
+        final b64 = _extractInteractionAudioBase64(decodedRaw);
         if (b64 != null && b64.isNotEmpty) {
           _activeKeyIndex = idx;
           debugPrint(
@@ -1110,17 +1383,26 @@ REPLY: <1 to 2 very short, complete, grammatically correct sentences under 25 wo
               : _wrapPcm24kToWav(audioBytes);
         }
 
-        lastTtsError = 'Gemini TTS returned no audio data.';
-        debugPrint(lastTtsError);
+        lastTtsError = 'Gemini TTS returned no audio.';
+        debugPrint('[StudyBuddy Net] TTS empty audio payload');
+        return null;
+      } on FormatException {
+        lastTtsError = 'Gemini TTS returned unreadable audio data.';
+        debugPrint('[StudyBuddy Net] TTS audio decode error');
         return null;
       } catch (e) {
-        lastTtsError = 'Gemini TTS error: $e';
-        debugPrint(lastTtsError);
+        final mapped = _mapNetworkException(e);
+        lastTtsError = mapped.message;
+        debugPrint(
+          '[StudyBuddy Net] TTS error (status=${mapped.statusCode}, network=${mapped.isNetworkError})',
+        );
         return null;
+      } finally {
+        if (ttsSw.isRunning) ttsSw.stop();
       }
     }
 
-    debugPrint(lastTtsError ?? 'All Gemini API keys hit TTS quota.');
+    debugPrint('[StudyBuddy Net] TTS quota reached on all keys');
     return null;
   }
 
